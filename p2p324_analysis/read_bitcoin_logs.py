@@ -8,7 +8,7 @@ from .models import Direction, LogEvent, LogEventType
 class BitcoinCoreLogReader:
     BLOCK_MESSAGES = frozenset({"block"})
     COMPACT_BLOCK_MESSAGES = frozenset({"cmpctblock"})
-    TX_RELAY_MESSAGES = frozenset({"tx", "wtxidrelay", "inv"})
+    TX_RELAY_MESSAGES = frozenset({"tx", "wtxidrelay", "inv", "getdata"})
     PEER_DISCOVERY_MESSAGES = frozenset({"getaddr", "addr", "addrv2"})
     HANDSHAKE_NEGOTIATION_MESSAGES = frozenset({"version", "verack", "sendaddrv2", "sendcmpct"})
     TIMESTAMP_RE = re.compile(r"^(?P<ts>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\s+(?P<body>.*)$")

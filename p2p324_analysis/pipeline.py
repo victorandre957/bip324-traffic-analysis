@@ -21,12 +21,27 @@ from .models import (
     LogEventType,
     PacketRecord,
     PassiveEvent,
+    PassiveEventType,
+    PassiveTimelineBucket,
+    TransportProtocol,
 )
 from .read_bitcoin_logs import BitcoinCoreLogReader
 from .read_ip_map import WarnetIpMapReader
 from .read_pcap import PcapFileReader
 from .validate_predictions import PredictionValidator
 from .write_reports import ReportWriter
+
+
+MAINNET_NO_LOG_THRESHOLDS = {
+    "block_arrival_min_bytes": 1_500_000,
+    "compact_block_min_bytes": 24_000,
+    "large_transaction_min_bytes": 2_800,
+    "peer_discovery_min_bytes": 232,
+}
+FALLBACK_PEER_DISCOVERY_MIN_BYTES = {
+    "warnet": 232,
+    "mainnet": MAINNET_NO_LOG_THRESHOLDS["peer_discovery_min_bytes"],
+}
 
 
 class DatasetConfig(BaseModel):
@@ -38,6 +53,8 @@ class DatasetConfig(BaseModel):
     ip_map_path: Path | None = None
     metadata_path: Path | None = None
     analysis_profile: str = "warnet"
+    event_flow_scope: str = "bip324-handshake"
+    bitcoin_port_filter: bool = False
 
 
 class DatasetResult(BaseModel):
@@ -46,6 +63,7 @@ class DatasetResult(BaseModel):
     config: DatasetConfig
     flow_features: list[FlowFeatures]
     passive_events: list[PassiveEvent]
+    passive_timeline: list[PassiveTimelineBucket] = Field(default_factory=list)
     log_events: list[LogEvent]
     evaluation: list[EvaluationRow]
     false_positive_events: list[FalsePositiveEvent]
@@ -77,14 +95,24 @@ class AnalysisPipeline:
         pcap_start, pcap_end = self._time_bounds(packets)
         ip_identities = WarnetIpMapReader().parse(config.ip_map_path)
         scoped_flows = self._build_scoped_flows(packets, ip_identities)
+        if config.bitcoin_port_filter:
+            scoped_flows = self._filter_flows_by_bitcoin_port(scoped_flows, config.analysis_profile)
         log_events = BitcoinCoreLogReader().parse_many(config.name, config.log_paths)
         block_arrival_min_bytes = self._average_incoming_block_size(log_events)
         compact_block_min_bytes = self._average_message_size(log_events, "cmpctblock")
         large_transaction_min_bytes = self._large_transaction_min_bytes(log_events, config.analysis_profile)
         peer_discovery_min_bytes = self._peer_discovery_min_bytes(log_events, config.analysis_profile)
-        features, passive_events = self._detect_passive_events(
+        if peer_discovery_min_bytes is None:
+            peer_discovery_min_bytes = self._fallback_peer_discovery_min_bytes(config.analysis_profile)
+        if config.analysis_profile == "mainnet" and not log_events:
+            block_arrival_min_bytes = MAINNET_NO_LOG_THRESHOLDS["block_arrival_min_bytes"]
+            compact_block_min_bytes = MAINNET_NO_LOG_THRESHOLDS["compact_block_min_bytes"]
+            large_transaction_min_bytes = MAINNET_NO_LOG_THRESHOLDS["large_transaction_min_bytes"]
+            peer_discovery_min_bytes = MAINNET_NO_LOG_THRESHOLDS["peer_discovery_min_bytes"]
+        features, passive_events, passive_timeline = self._detect_passive_events(
             config.name,
             config.analysis_profile,
+            config.event_flow_scope,
             scoped_flows,
             block_arrival_min_bytes,
             compact_block_min_bytes,
@@ -112,6 +140,7 @@ class AnalysisPipeline:
             config=config,
             flow_features=features,
             passive_events=passive_events,
+            passive_timeline=passive_timeline,
             log_events=log_events,
             evaluation=evaluation,
             false_positive_events=false_positive_events,
@@ -146,12 +175,13 @@ class AnalysisPipeline:
     def _detect_passive_events(
         dataset: str,
         analysis_profile: str,
+        event_flow_scope: str,
         flows: list[Flow],
         block_arrival_min_bytes: int | None,
         compact_block_min_bytes: int | None,
         large_transaction_min_bytes: int | None,
         peer_discovery_min_bytes: int | None,
-    ) -> tuple[list[FlowFeatures], list[PassiveEvent]]:
+    ) -> tuple[list[FlowFeatures], list[PassiveEvent], list[PassiveTimelineBucket]]:
         return PassiveMetadataDetector(
             dataset,
             block_arrival_min_bytes=block_arrival_min_bytes,
@@ -159,6 +189,7 @@ class AnalysisPipeline:
             large_transaction_min_bytes=large_transaction_min_bytes,
             peer_discovery_min_bytes=peer_discovery_min_bytes,
             peer_discovery_max_elapsed_seconds=None if analysis_profile == "mainnet" else 15.0,
+            event_flow_scope=event_flow_scope,
         ).analyze(flows)
 
     @classmethod
@@ -217,6 +248,20 @@ class AnalysisPipeline:
         return scoped
 
     @staticmethod
+    def _filter_flows_by_bitcoin_port(flows: list[Flow], analysis_profile: str) -> list[Flow]:
+        bitcoin_port = AnalysisPipeline._bitcoin_port_for_profile(analysis_profile)
+        return [
+            flow
+            for flow in flows
+            if flow.protocol == TransportProtocol.TCP
+            and (flow.endpoint_a[1] == bitcoin_port or flow.endpoint_b[1] == bitcoin_port)
+        ]
+
+    @staticmethod
+    def _bitcoin_port_for_profile(analysis_profile: str) -> int:
+        return 8333 if analysis_profile == "mainnet" else 18444
+
+    @staticmethod
     def _average_incoming_block_size(events: list[LogEvent]) -> int | None:
         sizes = [
             event.message_size
@@ -271,6 +316,10 @@ class AnalysisPipeline:
         return max(1, round(sum(sizes) / len(sizes)))
 
     @staticmethod
+    def _fallback_peer_discovery_min_bytes(analysis_profile: str) -> int | None:
+        return FALLBACK_PEER_DISCOVERY_MIN_BYTES.get(analysis_profile)
+
+    @staticmethod
     def _percentile(values: list[int], quantile: float) -> int:
         index = max(0, min(len(values) - 1, round((len(values) - 1) * quantile)))
         return values[index]
@@ -279,12 +328,14 @@ class AnalysisPipeline:
         exporter = ReportWriter(self.output_dir)
         all_features = [feature for result in results for feature in result.flow_features]
         all_events = [event for result in results for event in result.passive_events]
+        all_timeline = [bucket for result in results for bucket in result.passive_timeline]
         all_logs = [event for result in results for event in result.log_events]
         all_eval = [row for result in results for row in result.evaluation]
         all_false_positives = [event for result in results for event in result.false_positive_events]
 
         exporter.write_csv("flow_features.csv", all_features)
         exporter.write_csv("passive_events.csv", all_events)
+        exporter.write_csv("passive_timeline.csv", all_timeline)
         exporter.write_csv("log_events.csv", all_logs)
         exporter.write_csv("evaluation.csv", all_eval)
         exporter.write_csv("false_positive_events.csv", all_false_positives)
@@ -305,6 +356,9 @@ class AnalysisPipeline:
             fieldnames=[
                 "name",
                 "analysis_profile",
+                "event_flow_scope",
+                "bitcoin_port_filter",
+                "bitcoin_port",
                 "flow_count",
                 "candidate_flow_count",
                 "passive_event_count",
@@ -349,6 +403,23 @@ class AnalysisPipeline:
             ],
         )
         exporter.write_csv(
+            "notebook_detection_scope_comparison.csv",
+            AnalysisPipeline._detection_scope_comparison(results),
+            fieldnames=[
+                "dataset",
+                "event",
+                "mode",
+                "predicted",
+                "ground_truth",
+                "true_positive",
+                "false_positive",
+                "false_negative",
+                "precision",
+                "recall",
+                "f1",
+            ],
+        )
+        exporter.write_csv(
             "notebook_block_arrival_comparison.csv",
             [
                 {
@@ -369,6 +440,9 @@ class AnalysisPipeline:
                     result.config.name,
                     result.passive_events,
                     result.log_events,
+                    AnalysisPipeline._bitcoin_flow_ids(result.flow_features, result.ip_identities)
+                    if result.ip_identities
+                    else None,
                     result.validation_start_time,
                     result.validation_end_time,
                 )
@@ -440,6 +514,111 @@ class AnalysisPipeline:
                 "endpoint_b",
             ],
         )
+        exporter.write_csv(
+            "notebook_flow_timeline.csv",
+            AnalysisPipeline._flow_timeline_rows(results),
+            fieldnames=[
+                "dataset",
+                "mode",
+                "flow_id",
+                "scale_seconds",
+                "seconds_from_flow_start",
+                "phase",
+                "direction",
+                "observed_bytes",
+                "packet_count",
+                "burst_duration_seconds",
+                "previous_bucket_gap_seconds",
+                "burst_density_bytes_per_second",
+            ],
+        )
+        exporter.write_csv(
+            "notebook_event_evidence.csv",
+            AnalysisPipeline._event_evidence_rows(results),
+            fieldnames=[
+                "dataset",
+                "mode",
+                "event",
+                "flow_id",
+                "timestamp",
+                "direction",
+                "observed_bytes",
+                "signal_strength",
+                "window_seconds",
+                "evidence",
+                "limitations",
+                "threshold",
+                "temporal_support_flow_count",
+                "supporting_flow_count",
+                "inv_bytes",
+                "getdata_bytes",
+                "estimated_tx_bytes",
+                "inv_to_getdata_seconds",
+                "getdata_to_tx_seconds",
+            ],
+        )
+        exporter.write_csv(
+            "notebook_inv_announcements.csv",
+            AnalysisPipeline._inv_announcement_rows(results),
+            fieldnames=[
+                "dataset",
+                "mode",
+                "flow_id",
+                "timestamp",
+                "observed_bytes",
+                "estimated_inventory_items",
+                "matched_inv_log_bytes",
+                "matched_inventory_items",
+                "inventory_item_error",
+            ],
+        )
+        exporter.write_csv(
+            "notebook_transaction_relay_exchange.csv",
+            AnalysisPipeline._transaction_relay_exchange_rows(results),
+            fieldnames=[
+                "dataset",
+                "mode",
+                "flow_id",
+                "timestamp",
+                "estimated_tx_bytes",
+                "matched_tx_log_bytes",
+                "tx_size_error_bytes",
+                "tx_size_error_ratio",
+                "inv_bytes",
+                "getdata_bytes",
+                "inv_to_getdata_seconds",
+                "getdata_to_tx_seconds",
+            ],
+        )
+        exporter.write_csv(
+            "notebook_mainnet_handshake_peer_summary.csv",
+            AnalysisPipeline._mainnet_handshake_peer_summary(results),
+            fieldnames=[
+                "dataset",
+                "mode",
+                "inferred_node_ips",
+                "total_remote_ips",
+                "candidate_remote_ips",
+                "handshake_candidate_ip_coverage",
+                "total_tcp_flows",
+                "candidate_tcp_flows",
+                "handshake_candidate_flow_rate",
+            ],
+        )
+        exporter.write_csv(
+            "notebook_mainnet_handshake_peer_details.csv",
+            AnalysisPipeline._mainnet_handshake_peer_details(results),
+            fieldnames=[
+                "dataset",
+                "mode",
+                "inferred_node_ips",
+                "remote_ip",
+                "total_flows",
+                "candidate_flows",
+                "has_handshake_candidate",
+                "candidate_flow_ids",
+            ],
+        )
 
     @staticmethod
     def _false_positive_noise_summary(results: list[DatasetResult]) -> list[dict[str, Any]]:
@@ -480,6 +659,47 @@ class AnalysisPipeline:
             }
             for result in results
         ]
+
+    @staticmethod
+    def _detection_scope_comparison(results: list[DatasetResult]) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for result in results:
+            mode = AnalysisPipeline._comparison_mode(result.config)
+            if mode is None:
+                continue
+            dataset = AnalysisPipeline._comparison_base_name(result.config.name)
+            for evaluation in result.evaluation:
+                rows.append({
+                    "dataset": dataset,
+                    "event": AnalysisPipeline._event_label(evaluation.event_type),
+                    "mode": mode,
+                    "predicted": evaluation.predicted_count,
+                    "ground_truth": evaluation.ground_truth_count,
+                    "true_positive": evaluation.true_positive,
+                    "false_positive": evaluation.false_positive,
+                    "false_negative": evaluation.false_negative,
+                    "precision": evaluation.precision,
+                    "recall": evaluation.recall,
+                    "f1": evaluation.f1,
+                })
+        return rows
+
+    @staticmethod
+    def _comparison_mode(config: DatasetConfig) -> str | None:
+        if config.event_flow_scope == "all-flows" and not config.bitcoin_port_filter:
+            return "all flows"
+        if config.event_flow_scope == "all-flows" and config.bitcoin_port_filter:
+            return "bitcoin port"
+        if config.event_flow_scope == "bip324-handshake" and not config.bitcoin_port_filter:
+            return "BIP324 handshake filter"
+        return None
+
+    @staticmethod
+    def _comparison_base_name(name: str) -> str:
+        for suffix in ("-all-flows", "-bitcoin-port", "-bip324-handshake"):
+            if name.endswith(suffix):
+                return name.removesuffix(suffix)
+        return name
 
     @staticmethod
     def _false_positive_detail_counts(result: DatasetResult) -> dict[str, list[tuple[str, str, int]]]:
@@ -551,12 +771,295 @@ class AnalysisPipeline:
         ]
 
     @staticmethod
+    def _flow_timeline_rows(results: list[DatasetResult]) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for result in results:
+            mode = AnalysisPipeline._comparison_mode(result.config) or result.config.event_flow_scope
+            for bucket in result.passive_timeline:
+                if not AnalysisPipeline._in_validation_window(bucket.timestamp, result):
+                    continue
+                if bucket.scale_seconds not in {0.25, 1.0}:
+                    continue
+                rows.append({
+                    "dataset": AnalysisPipeline._comparison_base_name(result.config.name),
+                    "mode": mode,
+                    "flow_id": bucket.flow_id,
+                    "scale_seconds": bucket.scale_seconds,
+                    "seconds_from_flow_start": round(bucket.seconds_from_flow_start, 3),
+                    "phase": bucket.phase,
+                    "direction": str(bucket.direction),
+                    "observed_bytes": bucket.observed_bytes,
+                    "packet_count": bucket.packet_count,
+                    "burst_duration_seconds": round(bucket.burst_duration_seconds, 6),
+                    "previous_bucket_gap_seconds": (
+                        round(bucket.previous_bucket_gap_seconds, 6)
+                        if bucket.previous_bucket_gap_seconds is not None
+                        else None
+                    ),
+                    "burst_density_bytes_per_second": round(bucket.burst_density_bytes_per_second, 2),
+                })
+        return rows
+
+    @staticmethod
+    def _event_evidence_rows(results: list[DatasetResult]) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for result in results:
+            mode = AnalysisPipeline._comparison_mode(result.config) or result.config.event_flow_scope
+            for event in result.passive_events:
+                if not AnalysisPipeline._in_validation_window(event.timestamp, result):
+                    continue
+                details = event.details
+                rows.append({
+                    "dataset": AnalysisPipeline._comparison_base_name(result.config.name),
+                    "mode": mode,
+                    "event": AnalysisPipeline._event_label(event.event_type),
+                    "flow_id": event.flow_id,
+                    "timestamp": AnalysisPipeline._iso_time(event.timestamp),
+                    "direction": str(event.direction),
+                    "observed_bytes": event.observed_bytes,
+                    "signal_strength": event.signal_strength,
+                    "window_seconds": event.window_seconds,
+                    "evidence": details.get("evidence"),
+                    "limitations": details.get("limitations"),
+                    "threshold": details.get("threshold"),
+                    "temporal_support_flow_count": details.get("temporal_support_flow_count"),
+                    "supporting_flow_count": details.get("supporting_flow_count"),
+                    "inv_bytes": details.get("inv_bytes"),
+                    "getdata_bytes": details.get("getdata_bytes"),
+                    "estimated_tx_bytes": details.get("estimated_tx_bytes"),
+                    "inv_to_getdata_seconds": details.get("inv_to_getdata_seconds"),
+                    "getdata_to_tx_seconds": details.get("getdata_to_tx_seconds"),
+                })
+        return rows
+
+    @staticmethod
+    def _transaction_relay_exchange_rows(results: list[DatasetResult]) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for result in results:
+            mode = AnalysisPipeline._comparison_mode(result.config) or result.config.event_flow_scope
+            truth = PredictionValidator(result.config.analysis_profile)._transaction_relay_exchange_truth(
+                result.log_events
+            )
+            available_truth = list(truth)
+            for event in result.passive_events:
+                if str(event.event_type) != "transaction_relay_exchange_candidate":
+                    continue
+                details = event.details
+                estimated_tx_bytes = int(details.get("estimated_tx_bytes", event.observed_bytes) or 0)
+                matched_truth = AnalysisPipeline._closest_truth_event(
+                    event.timestamp,
+                    available_truth,
+                    PredictionValidator.WINDOWS[PassiveEventType.TRANSACTION_RELAY_EXCHANGE],
+                )
+                matched_tx_bytes = matched_truth.message_size if matched_truth else None
+                if matched_truth in available_truth:
+                    available_truth.remove(matched_truth)
+                error_bytes = (
+                    abs(estimated_tx_bytes - matched_tx_bytes)
+                    if matched_tx_bytes is not None
+                    else None
+                )
+                rows.append({
+                    "dataset": AnalysisPipeline._comparison_base_name(result.config.name),
+                    "mode": mode,
+                    "flow_id": event.flow_id,
+                    "timestamp": AnalysisPipeline._iso_time(event.timestamp),
+                    "estimated_tx_bytes": estimated_tx_bytes,
+                    "matched_tx_log_bytes": matched_tx_bytes,
+                    "tx_size_error_bytes": error_bytes,
+                    "tx_size_error_ratio": (
+                        error_bytes / matched_tx_bytes
+                        if error_bytes is not None and matched_tx_bytes
+                        else None
+                    ),
+                    "inv_bytes": details.get("inv_bytes"),
+                    "getdata_bytes": details.get("getdata_bytes"),
+                    "inv_to_getdata_seconds": details.get("inv_to_getdata_seconds"),
+                    "getdata_to_tx_seconds": details.get("getdata_to_tx_seconds"),
+                })
+        return rows
+
+    @staticmethod
+    def _inv_announcement_rows(results: list[DatasetResult]) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for result in results:
+            mode = AnalysisPipeline._comparison_mode(result.config) or result.config.event_flow_scope
+            truth = PredictionValidator(result.config.analysis_profile)._inv_announcement_truth(result.log_events)
+            available_truth = list(truth)
+            for event in result.passive_events:
+                if event.event_type != PassiveEventType.INV_ANNOUNCEMENT:
+                    continue
+                matched_truth = AnalysisPipeline._closest_truth_event(
+                    event.timestamp,
+                    available_truth,
+                    PredictionValidator.WINDOWS[PassiveEventType.INV_ANNOUNCEMENT],
+                )
+                matched_bytes = matched_truth.message_size if matched_truth else None
+                if matched_truth in available_truth:
+                    available_truth.remove(matched_truth)
+                estimated_items = AnalysisPipeline._estimated_inventory_items(event.observed_bytes)
+                matched_items = (
+                    AnalysisPipeline._estimated_inventory_items(matched_bytes)
+                    if matched_bytes is not None
+                    else None
+                )
+                rows.append({
+                    "dataset": AnalysisPipeline._comparison_base_name(result.config.name),
+                    "mode": mode,
+                    "flow_id": event.flow_id,
+                    "timestamp": AnalysisPipeline._iso_time(event.timestamp),
+                    "observed_bytes": event.observed_bytes,
+                    "estimated_inventory_items": estimated_items,
+                    "matched_inv_log_bytes": matched_bytes,
+                    "matched_inventory_items": matched_items,
+                    "inventory_item_error": (
+                        abs(estimated_items - matched_items)
+                        if matched_items is not None
+                        else None
+                    ),
+                })
+        return rows
+
+    @staticmethod
+    def _estimated_inventory_items(message_bytes: int) -> int:
+        return max(1, round(max(0, message_bytes - 1) / 36))
+
+    @staticmethod
+    def _closest_truth_event(timestamp: float, truth: list[LogEvent], window: float) -> LogEvent | None:
+        candidates = [
+            event
+            for event in truth
+            if abs(event.timestamp - timestamp) <= window
+        ]
+        if not candidates:
+            return None
+        return min(candidates, key=lambda event: abs(event.timestamp - timestamp))
+
+    @staticmethod
+    def _mainnet_handshake_peer_summary(results: list[DatasetResult]) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for result in results:
+            if result.config.analysis_profile != "mainnet":
+                continue
+            remote_counts = AnalysisPipeline._mainnet_remote_ip_counts(result.flow_features)
+            if not remote_counts:
+                continue
+            node_ips = AnalysisPipeline._inferred_node_ips(result.flow_features)
+            candidate_remote_ips = {
+                remote_ip
+                for remote_ip, counts in remote_counts.items()
+                if counts["candidate_flows"] > 0
+            }
+            total_tcp_flows = sum(counts["total_flows"] for counts in remote_counts.values())
+            candidate_tcp_flows = sum(counts["candidate_flows"] for counts in remote_counts.values())
+            total_remote_ips = len(remote_counts)
+            rows.append({
+                "dataset": AnalysisPipeline._comparison_base_name(result.config.name),
+                "mode": AnalysisPipeline._comparison_mode(result.config) or result.config.event_flow_scope,
+                "inferred_node_ips": ";".join(node_ips),
+                "total_remote_ips": total_remote_ips,
+                "candidate_remote_ips": len(candidate_remote_ips),
+                "handshake_candidate_ip_coverage": (
+                    len(candidate_remote_ips) / total_remote_ips if total_remote_ips else 0.0
+                ),
+                "total_tcp_flows": total_tcp_flows,
+                "candidate_tcp_flows": candidate_tcp_flows,
+                "handshake_candidate_flow_rate": (
+                    candidate_tcp_flows / total_tcp_flows if total_tcp_flows else 0.0
+                ),
+            })
+        return rows
+
+    @staticmethod
+    def _mainnet_handshake_peer_details(results: list[DatasetResult]) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for result in results:
+            if result.config.analysis_profile != "mainnet":
+                continue
+            node_ips = AnalysisPipeline._inferred_node_ips(result.flow_features)
+            remote_counts = AnalysisPipeline._mainnet_remote_ip_counts(result.flow_features)
+            for remote_ip, counts in sorted(remote_counts.items()):
+                candidate_flow_ids = sorted(counts["candidate_flow_ids"])
+                rows.append({
+                    "dataset": AnalysisPipeline._comparison_base_name(result.config.name),
+                    "mode": AnalysisPipeline._comparison_mode(result.config) or result.config.event_flow_scope,
+                    "inferred_node_ips": ";".join(node_ips),
+                    "remote_ip": remote_ip,
+                    "total_flows": counts["total_flows"],
+                    "candidate_flows": counts["candidate_flows"],
+                    "has_handshake_candidate": counts["candidate_flows"] > 0,
+                    "candidate_flow_ids": ";".join(candidate_flow_ids[:10]),
+                })
+        return rows
+
+    @staticmethod
+    def _inferred_node_ips(features: list[FlowFeatures]) -> list[str]:
+        peer_sets: dict[str, set[str]] = defaultdict(set)
+        flow_counts: Counter[str] = Counter()
+        for feature in features:
+            if feature.key[0] != TransportProtocol.TCP:
+                continue
+            endpoint_a, endpoint_b = feature.key[1], feature.key[2]
+            peer_sets[endpoint_a[0]].add(endpoint_b[0])
+            peer_sets[endpoint_b[0]].add(endpoint_a[0])
+            flow_counts[endpoint_a[0]] += 1
+            flow_counts[endpoint_b[0]] += 1
+        if not peer_sets:
+            return []
+        max_peer_count = max(len(peers) for peers in peer_sets.values())
+        minimum_peer_count = max(10, round(max_peer_count * 0.10))
+        candidates = [
+            ip
+            for ip, peers in peer_sets.items()
+            if len(peers) >= minimum_peer_count
+        ]
+        if not candidates:
+            candidates = [max(peer_sets, key=lambda ip: len(peer_sets[ip]))]
+        return sorted(
+            candidates,
+            key=lambda ip: (len(peer_sets[ip]), flow_counts[ip], ip),
+            reverse=True,
+        )
+
+    @staticmethod
+    def _mainnet_remote_ip_counts(features: list[FlowFeatures]) -> dict[str, dict[str, Any]]:
+        node_ips = set(AnalysisPipeline._inferred_node_ips(features))
+        if not node_ips:
+            return {}
+        remote_counts: dict[str, dict[str, Any]] = defaultdict(
+            lambda: {"total_flows": 0, "candidate_flows": 0, "candidate_flow_ids": set()}
+        )
+        for feature in features:
+            if feature.key[0] != TransportProtocol.TCP:
+                continue
+            endpoint_a, endpoint_b = feature.key[1], feature.key[2]
+            if endpoint_a[0] in node_ips and endpoint_b[0] in node_ips:
+                continue
+            if endpoint_a[0] in node_ips:
+                remote_ip = endpoint_b[0]
+            elif endpoint_b[0] in node_ips:
+                remote_ip = endpoint_a[0]
+            else:
+                continue
+            remote_counts[remote_ip]["total_flows"] += 1
+            if feature.bitcoin_v2_candidate:
+                remote_counts[remote_ip]["candidate_flows"] += 1
+                remote_counts[remote_ip]["candidate_flow_ids"].add(feature.flow_id)
+        return remote_counts
+
+    @staticmethod
     def _event_label(event_type: str) -> str:
         return {
             "bip324_handshake_candidate": "BIP324 handshake",
             "block_arrival_candidate": "Block arrival",
             "compact_block_candidate": "Compact block arrival",
+            "block_propagation_wave_candidate": "Block propagation wave",
             "large_transaction_candidate": "Large transaction",
+            "inv_announcement_candidate": "INV announcement",
+            "inventory_like_candidate": "Inventory-like burst",
+            "request_like_candidate": "Request-like burst",
+            "tx_like_candidate": "TX-like burst",
+            "transaction_relay_exchange_candidate": "Transaction relay exchange",
             "peer_discovery_response_candidate": "Address response",
         }.get(str(event_type), str(event_type))
 
@@ -679,6 +1182,10 @@ class AnalysisPipeline:
                 return "noise burst had a compact-block-like size"
             if event_type == "large_transaction_candidate":
                 return "noise burst matched the run-specific large-transaction byte range"
+            if event_type == "inv_announcement_candidate":
+                return "small burst matched an INV-sized inventory announcement"
+            if event_type == "transaction_relay_exchange_candidate":
+                return "small request-response bursts were followed by a transaction-sized burst"
             if event_type == "peer_discovery_response_candidate":
                 return "small early-session burst matched an address-response pattern"
             return "non-Bitcoin noise matched a passive detector heuristic"
@@ -691,6 +1198,11 @@ class AnalysisPipeline:
         return DatasetSummary(
             name=result.config.name,
             analysis_profile=result.config.analysis_profile,
+            event_flow_scope=result.config.event_flow_scope,
+            bitcoin_port_filter=result.config.bitcoin_port_filter,
+            bitcoin_port=AnalysisPipeline._bitcoin_port_for_profile(result.config.analysis_profile)
+            if result.config.bitcoin_port_filter
+            else None,
             pcap_path=str(result.config.pcap_path),
             log_paths=[str(path) for path in result.config.log_paths],
             ip_map_path=str(result.config.ip_map_path) if result.config.ip_map_path else None,
@@ -807,7 +1319,7 @@ def discover_directory_datasets(
     analysis_profile: str = "warnet",
 ) -> list[DatasetConfig]:
     data_dir = Path(data_dir)
-    pcaps = sorted(data_dir.glob(pcap_glob))
+    pcaps = _pcaps_in(data_dir) if pcap_glob == "auto" else sorted(data_dir.glob(pcap_glob))
     logs = sorted(data_dir.glob(log_glob)) if log_glob else []
     prefix = dataset_prefix or data_dir.name
 
@@ -818,7 +1330,7 @@ def discover_directory_datasets(
             name = prefix
         else:
             paired_logs = _paired_mainnet_logs(pcap, logs)
-            name = f"{prefix}-{idx}-{pcap.stem}"
+            name = f"{prefix}-{idx}-{_capture_stem(pcap)}"
         datasets.append(
             DatasetConfig(
                 name=name,
@@ -837,7 +1349,12 @@ def _default_warnet_dir(root: Path) -> Path:
 
 
 def _pcaps_in(directory: Path) -> list[Path]:
-    return sorted([*directory.glob("*.pcap"), *directory.glob("*.pcapng")])
+    return sorted([
+        *directory.glob("*.pcap"),
+        *directory.glob("*.pcapng"),
+        *directory.glob("*.pcap.gz"),
+        *directory.glob("*.pcapng.gz"),
+    ])
 
 
 def _preferred_pcap(pcaps: list[Path]) -> Path:
@@ -850,7 +1367,7 @@ def _preferred_pcap(pcaps: list[Path]) -> Path:
 def _paired_mainnet_logs(pcap: Path, logs: list[Path]) -> list[Path]:
     if not logs:
         return []
-    suffix = pcap.stem.removeprefix("captura_p2p_v2")
+    suffix = _capture_stem(pcap).removeprefix("captura_p2p_v2")
     expected = f"debug{suffix}.log" if suffix else "debug.log"
     for log in logs:
         if log.name == expected:
@@ -866,3 +1383,11 @@ def _metadata_for_pcap(pcap: Path) -> Path | None:
 def _ip_map_for_pcap(pcap: Path) -> Path | None:
     ip_map = pcap.parent / "ip-map.txt"
     return ip_map if ip_map.exists() else None
+
+
+def _capture_stem(pcap: Path) -> str:
+    name = pcap.name
+    for suffix in (".pcap.gz", ".pcapng.gz", ".pcap", ".pcapng"):
+        if name.endswith(suffix):
+            return name.removesuffix(suffix)
+    return pcap.stem

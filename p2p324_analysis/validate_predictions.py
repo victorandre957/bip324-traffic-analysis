@@ -8,7 +8,13 @@ class PredictionValidator:
         PassiveEventType.BIP324_HANDSHAKE: "BIP324 handshake",
         PassiveEventType.BLOCK_ARRIVAL: "Block arrival",
         PassiveEventType.COMPACT_BLOCK_ARRIVAL: "Compact block arrival",
+        PassiveEventType.BLOCK_PROPAGATION_WAVE: "Block propagation wave",
         PassiveEventType.LARGE_TRANSACTION: "Large transaction",
+        PassiveEventType.INV_ANNOUNCEMENT: "INV announcement",
+        PassiveEventType.INVENTORY_LIKE: "Inventory-like burst",
+        PassiveEventType.REQUEST_LIKE: "Request-like burst",
+        PassiveEventType.TX_LIKE: "TX-like burst",
+        PassiveEventType.TRANSACTION_RELAY_EXCHANGE: "Transaction relay exchange",
         PassiveEventType.PEER_DISCOVERY_RESPONSE: "Address response",
     }
     EVENT_MAP = {
@@ -24,18 +30,46 @@ class PredictionValidator:
         PassiveEventType.COMPACT_BLOCK_ARRIVAL: {
             LogEventType.COMPACT_BLOCK_MESSAGE,
         },
+        PassiveEventType.BLOCK_PROPAGATION_WAVE: {
+            LogEventType.BLOCK_MESSAGE,
+            LogEventType.COMPACT_BLOCK_MESSAGE,
+            LogEventType.BLOCK_RECEIVED,
+        },
         PassiveEventType.PEER_DISCOVERY_RESPONSE: {
             LogEventType.PEER_DISCOVERY_MESSAGE,
+        },
+        PassiveEventType.TRANSACTION_RELAY_EXCHANGE: {
+            LogEventType.TX_OR_RELAY_MESSAGE,
+        },
+        PassiveEventType.INV_ANNOUNCEMENT: {
+            LogEventType.TX_OR_RELAY_MESSAGE,
+        },
+        PassiveEventType.INVENTORY_LIKE: {
+            LogEventType.TX_OR_RELAY_MESSAGE,
+        },
+        PassiveEventType.REQUEST_LIKE: {
+            LogEventType.TX_OR_RELAY_MESSAGE,
+            LogEventType.BLOCK_REQUEST,
+        },
+        PassiveEventType.TX_LIKE: {
+            LogEventType.TX_OR_RELAY_MESSAGE,
         },
     }
     WINDOWS = {
         PassiveEventType.BIP324_HANDSHAKE: 5.0,
         PassiveEventType.BLOCK_ARRIVAL: 8.0,
         PassiveEventType.COMPACT_BLOCK_ARRIVAL: 4.0,
+        PassiveEventType.BLOCK_PROPAGATION_WAVE: 5.0,
         PassiveEventType.LARGE_TRANSACTION: 3.0,
+        PassiveEventType.INV_ANNOUNCEMENT: 3.0,
+        PassiveEventType.INVENTORY_LIKE: 3.0,
+        PassiveEventType.REQUEST_LIKE: 3.0,
+        PassiveEventType.TX_LIKE: 3.0,
+        PassiveEventType.TRANSACTION_RELAY_EXCHANGE: 5.0,
         PassiveEventType.PEER_DISCOVERY_RESPONSE: 3.0,
     }
     BLOCK_TEMPORAL_GROUP_SECONDS = 3.0
+    HANDSHAKE_CONNECTION_GROUP_SECONDS = 0.01
     BLOCK_INTERVAL_WINDOW_FRACTION = 0.4
     MAINNET_BLOCK_INTERVAL_SECONDS = 600.0
     MAINNET_BLOCK_INTERVAL_TOLERANCE_SECONDS = 120.0
@@ -56,17 +90,37 @@ class PredictionValidator:
         truth = self._inside_validation_window(truth, validation_start, validation_end)
         return [
             self._handshake_row(dataset, predictions, truth, bitcoin_flow_ids, validation_start, validation_end),
-            self._block_interval_row(dataset, predictions, truth, validation_start, validation_end),
-            self._compact_block_row(dataset, predictions, truth, validation_start, validation_end),
+            self._block_interval_row(dataset, predictions, truth, bitcoin_flow_ids, validation_start, validation_end),
+            self._compact_block_row(dataset, predictions, truth, bitcoin_flow_ids, validation_start, validation_end),
+            self._block_propagation_wave_row(
+                dataset,
+                predictions,
+                truth,
+                bitcoin_flow_ids,
+                validation_start,
+                validation_end,
+            ),
             self._large_transaction_row(
                 dataset,
                 predictions,
                 truth,
+                bitcoin_flow_ids,
                 large_transaction_min_bytes,
                 validation_start,
                 validation_end,
             ),
-            self._peer_discovery_row(dataset, predictions, truth, validation_start, validation_end),
+            self._inv_announcement_row(dataset, predictions, truth, bitcoin_flow_ids, validation_start, validation_end),
+            self._request_like_row(dataset, predictions, truth, bitcoin_flow_ids, validation_start, validation_end),
+            self._tx_like_row(dataset, predictions, truth, bitcoin_flow_ids, validation_start, validation_end),
+            self._transaction_relay_exchange_row(
+                dataset,
+                predictions,
+                truth,
+                bitcoin_flow_ids,
+                validation_start,
+                validation_end,
+            ),
+            self._peer_discovery_row(dataset, predictions, truth, bitcoin_flow_ids, validation_start, validation_end),
         ]
 
     def false_positive_predictions(
@@ -90,6 +144,10 @@ class PredictionValidator:
             validation_start,
             validation_end,
         )
+        handshake_predictions = self._deduplicate_temporal_truth(
+            handshake_predictions,
+            self.HANDSHAKE_CONNECTION_GROUP_SECONDS,
+        )
         false_positives.extend(
             self._false_positive_matches(
                 handshake_predictions,
@@ -107,7 +165,7 @@ class PredictionValidator:
             validation_end,
         )
         false_positives.extend(
-            self._false_positive_matches(block_predictions, block_truth, block_window, None)
+            self._false_positive_matches(block_predictions, block_truth, block_window, bitcoin_flow_ids)
         )
         false_positives.extend(
             self._generic_false_positive_matches(
@@ -115,6 +173,18 @@ class PredictionValidator:
                 self._compact_block_truth(truth),
                 PassiveEventType.COMPACT_BLOCK_ARRIVAL,
                 self.WINDOWS[PassiveEventType.COMPACT_BLOCK_ARRIVAL],
+                bitcoin_flow_ids,
+                validation_start,
+                validation_end,
+            )
+        )
+        false_positives.extend(
+            self._generic_false_positive_matches(
+                predictions,
+                self._profile_block_truth(truth),
+                PassiveEventType.BLOCK_PROPAGATION_WAVE,
+                self.WINDOWS[PassiveEventType.BLOCK_PROPAGATION_WAVE],
+                bitcoin_flow_ids,
                 validation_start,
                 validation_end,
             )
@@ -125,6 +195,51 @@ class PredictionValidator:
                 self._large_transaction_truth(truth, large_transaction_min_bytes),
                 PassiveEventType.LARGE_TRANSACTION,
                 self.WINDOWS[PassiveEventType.LARGE_TRANSACTION],
+                bitcoin_flow_ids,
+                validation_start,
+                validation_end,
+            )
+        )
+        false_positives.extend(
+            self._generic_false_positive_matches(
+                predictions,
+                self._inv_announcement_truth(truth),
+                PassiveEventType.INV_ANNOUNCEMENT,
+                self.WINDOWS[PassiveEventType.INV_ANNOUNCEMENT],
+                bitcoin_flow_ids,
+                validation_start,
+                validation_end,
+            )
+        )
+        false_positives.extend(
+            self._generic_false_positive_matches(
+                predictions,
+                self._request_like_truth(truth),
+                PassiveEventType.REQUEST_LIKE,
+                self.WINDOWS[PassiveEventType.REQUEST_LIKE],
+                bitcoin_flow_ids,
+                validation_start,
+                validation_end,
+            )
+        )
+        false_positives.extend(
+            self._generic_false_positive_matches(
+                predictions,
+                self._tx_like_truth(truth),
+                PassiveEventType.TX_LIKE,
+                self.WINDOWS[PassiveEventType.TX_LIKE],
+                bitcoin_flow_ids,
+                validation_start,
+                validation_end,
+            )
+        )
+        false_positives.extend(
+            self._generic_false_positive_matches(
+                predictions,
+                self._transaction_relay_exchange_truth(truth),
+                PassiveEventType.TRANSACTION_RELAY_EXCHANGE,
+                self.WINDOWS[PassiveEventType.TRANSACTION_RELAY_EXCHANGE],
+                bitcoin_flow_ids,
                 validation_start,
                 validation_end,
             )
@@ -135,6 +250,7 @@ class PredictionValidator:
                 self._peer_discovery_truth(truth),
                 PassiveEventType.PEER_DISCOVERY_RESPONSE,
                 self.WINDOWS[PassiveEventType.PEER_DISCOVERY_RESPONSE],
+                bitcoin_flow_ids,
                 validation_start,
                 validation_end,
             )
@@ -146,6 +262,7 @@ class PredictionValidator:
         dataset: str,
         predictions: list[PassiveEvent],
         truth: list[LogEvent],
+        bitcoin_flow_ids: set[str] | None = None,
         validation_start: float | None = None,
         validation_end: float | None = None,
     ) -> list[EvaluationRow]:
@@ -158,24 +275,27 @@ class PredictionValidator:
             validation_start,
             validation_end,
         )
+        size_window = self.WINDOWS[PassiveEventType.BLOCK_ARRIVAL]
         return [
-            self._count_row(
+            self._matching_row(
                 dataset,
                 PassiveEventType.BLOCK_ARRIVAL,
                 "Block arrival: size only",
                 size_predictions,
                 block_truth,
-                0.0,
+                size_window,
+                bitcoin_flow_ids,
                 validation_start,
                 validation_end,
             ),
-            self._count_row(
+            self._matching_row(
                 dataset,
                 PassiveEventType.BLOCK_ARRIVAL,
                 "Block arrival: size + interval",
                 interval_predictions,
                 block_truth,
                 interval_window,
+                bitcoin_flow_ids,
                 validation_start,
                 validation_end,
             ),
@@ -200,6 +320,7 @@ class PredictionValidator:
             validation_start,
             validation_end,
         )
+        predicted = self._deduplicate_temporal_truth(predicted, self.HANDSHAKE_CONNECTION_GROUP_SECONDS)
         return self._matching_row(
             dataset,
             PassiveEventType.BIP324_HANDSHAKE,
@@ -217,6 +338,7 @@ class PredictionValidator:
         dataset: str,
         predictions: list[PassiveEvent],
         truth: list[LogEvent],
+        bitcoin_flow_ids: set[str] | None,
         validation_start: float | None,
         validation_end: float | None,
     ) -> EvaluationRow:
@@ -227,13 +349,14 @@ class PredictionValidator:
             validation_start,
             validation_end,
         )
-        return self._count_row(
+        return self._matching_row(
             dataset,
             PassiveEventType.BLOCK_ARRIVAL,
             self.LABELS[PassiveEventType.BLOCK_ARRIVAL],
             predicted,
             ground_truth,
             window,
+            bitcoin_flow_ids,
             validation_start,
             validation_end,
         )
@@ -243,6 +366,7 @@ class PredictionValidator:
         dataset: str,
         predictions: list[PassiveEvent],
         truth: list[LogEvent],
+        bitcoin_flow_ids: set[str] | None,
         validation_start: float | None,
         validation_end: float | None,
     ) -> EvaluationRow:
@@ -264,7 +388,39 @@ class PredictionValidator:
             predicted,
             ground_truth,
             window,
-            None,
+            bitcoin_flow_ids,
+            validation_start,
+            validation_end,
+        )
+
+    def _block_propagation_wave_row(
+        self,
+        dataset: str,
+        predictions: list[PassiveEvent],
+        truth: list[LogEvent],
+        bitcoin_flow_ids: set[str] | None,
+        validation_start: float | None,
+        validation_end: float | None,
+    ) -> EvaluationRow:
+        event_type = PassiveEventType.BLOCK_PROPAGATION_WAVE
+        window = self.WINDOWS[event_type]
+        ground_truth = self._profile_block_truth(truth)
+        predicted = self._predictions_for_type(
+            predictions,
+            event_type,
+            ground_truth,
+            window,
+            validation_start,
+            validation_end,
+        )
+        return self._matching_row(
+            dataset,
+            event_type,
+            self.LABELS[event_type],
+            predicted,
+            ground_truth,
+            window,
+            bitcoin_flow_ids,
             validation_start,
             validation_end,
         )
@@ -274,6 +430,7 @@ class PredictionValidator:
         dataset: str,
         predictions: list[PassiveEvent],
         truth: list[LogEvent],
+        bitcoin_flow_ids: set[str] | None,
         large_transaction_min_bytes: int | None,
         validation_start: float | None,
         validation_end: float | None,
@@ -296,7 +453,7 @@ class PredictionValidator:
             predicted,
             ground_truth,
             window,
-            None,
+            bitcoin_flow_ids,
             validation_start,
             validation_end,
         )
@@ -306,6 +463,7 @@ class PredictionValidator:
         dataset: str,
         predictions: list[PassiveEvent],
         truth: list[LogEvent],
+        bitcoin_flow_ids: set[str] | None,
         validation_start: float | None,
         validation_end: float | None,
     ) -> EvaluationRow:
@@ -327,7 +485,135 @@ class PredictionValidator:
             predicted,
             ground_truth,
             window,
-            None,
+            bitcoin_flow_ids,
+            validation_start,
+            validation_end,
+        )
+
+    def _transaction_relay_exchange_row(
+        self,
+        dataset: str,
+        predictions: list[PassiveEvent],
+        truth: list[LogEvent],
+        bitcoin_flow_ids: set[str] | None,
+        validation_start: float | None,
+        validation_end: float | None,
+    ) -> EvaluationRow:
+        event_type = PassiveEventType.TRANSACTION_RELAY_EXCHANGE
+        window = self.WINDOWS[event_type]
+        ground_truth = self._transaction_relay_exchange_truth(truth)
+        predicted = self._predictions_for_type(
+            predictions,
+            event_type,
+            ground_truth,
+            window,
+            validation_start,
+            validation_end,
+        )
+        return self._matching_row(
+            dataset,
+            event_type,
+            self.LABELS[event_type],
+            predicted,
+            ground_truth,
+            window,
+            bitcoin_flow_ids,
+            validation_start,
+            validation_end,
+        )
+
+    def _inv_announcement_row(
+        self,
+        dataset: str,
+        predictions: list[PassiveEvent],
+        truth: list[LogEvent],
+        bitcoin_flow_ids: set[str] | None,
+        validation_start: float | None,
+        validation_end: float | None,
+    ) -> EvaluationRow:
+        event_type = PassiveEventType.INV_ANNOUNCEMENT
+        window = self.WINDOWS[event_type]
+        ground_truth = self._inv_announcement_truth(truth)
+        predicted = self._predictions_for_type(
+            predictions,
+            event_type,
+            ground_truth,
+            window,
+            validation_start,
+            validation_end,
+        )
+        return self._matching_row(
+            dataset,
+            event_type,
+            self.LABELS[event_type],
+            predicted,
+            ground_truth,
+            window,
+            bitcoin_flow_ids,
+            validation_start,
+            validation_end,
+        )
+
+    def _request_like_row(
+        self,
+        dataset: str,
+        predictions: list[PassiveEvent],
+        truth: list[LogEvent],
+        bitcoin_flow_ids: set[str] | None,
+        validation_start: float | None,
+        validation_end: float | None,
+    ) -> EvaluationRow:
+        event_type = PassiveEventType.REQUEST_LIKE
+        window = self.WINDOWS[event_type]
+        ground_truth = self._request_like_truth(truth)
+        predicted = self._predictions_for_type(
+            predictions,
+            event_type,
+            ground_truth,
+            window,
+            validation_start,
+            validation_end,
+        )
+        return self._matching_row(
+            dataset,
+            event_type,
+            self.LABELS[event_type],
+            predicted,
+            ground_truth,
+            window,
+            bitcoin_flow_ids,
+            validation_start,
+            validation_end,
+        )
+
+    def _tx_like_row(
+        self,
+        dataset: str,
+        predictions: list[PassiveEvent],
+        truth: list[LogEvent],
+        bitcoin_flow_ids: set[str] | None,
+        validation_start: float | None,
+        validation_end: float | None,
+    ) -> EvaluationRow:
+        event_type = PassiveEventType.TX_LIKE
+        window = self.WINDOWS[event_type]
+        ground_truth = self._tx_like_truth(truth)
+        predicted = self._predictions_for_type(
+            predictions,
+            event_type,
+            ground_truth,
+            window,
+            validation_start,
+            validation_end,
+        )
+        return self._matching_row(
+            dataset,
+            event_type,
+            self.LABELS[event_type],
+            predicted,
+            ground_truth,
+            window,
+            bitcoin_flow_ids,
             validation_start,
             validation_end,
         )
@@ -363,8 +649,19 @@ class PredictionValidator:
         )
 
     def _handshake_truth(self, truth: list[LogEvent]) -> list[LogEvent]:
-        events = [event for event in truth if event.event_type in self.EVENT_MAP[PassiveEventType.BIP324_HANDSHAKE]]
-        return self._deduplicate_handshake_truth(events)
+        start_events = [
+            event
+            for event in truth
+            if event.event_type == LogEventType.BIP324_HANDSHAKE
+        ]
+        if start_events:
+            return sorted(start_events, key=lambda event: event.timestamp)
+        events = [
+            event
+            for event in truth
+            if event.event_type in self.EVENT_MAP[PassiveEventType.BIP324_HANDSHAKE]
+        ]
+        return self._deduplicate_temporal_truth(events, self.HANDSHAKE_CONNECTION_GROUP_SECONDS)
 
     def _block_truth(self, truth: list[LogEvent]) -> list[LogEvent]:
         return [event for event in truth if event.event_type in self.EVENT_MAP[PassiveEventType.BLOCK_ARRIVAL]]
@@ -397,6 +694,78 @@ class PredictionValidator:
             and event.message_size is not None
             and event.message_size >= large_transaction_min_bytes
         ]
+
+    def _transaction_relay_exchange_truth(self, truth: list[LogEvent]) -> list[LogEvent]:
+        by_peer: dict[tuple[str, int | str | None], list[LogEvent]] = defaultdict(list)
+        for event in truth:
+            if event.event_type != LogEventType.TX_OR_RELAY_MESSAGE:
+                continue
+            if event.message_type not in {"inv", "getdata", "tx"}:
+                continue
+            key = (event.node, event.peer_id if event.peer_id is not None else event.peer_addr)
+            by_peer[key].append(event)
+
+        exchanges: list[LogEvent] = []
+        for events in by_peer.values():
+            ordered = sorted(events, key=lambda event: event.timestamp)
+            for index, event in enumerate(ordered):
+                if event.message_type != "inv":
+                    continue
+                getdata = self._next_message(ordered, index + 1, "getdata", event.timestamp + 5.0)
+                if getdata is None:
+                    continue
+                tx = self._next_message(ordered, ordered.index(getdata) + 1, "tx", getdata.timestamp + 5.0)
+                if tx is not None and tx.message_size is not None and tx.message_size > 0:
+                    exchanges.append(tx)
+        return sorted(exchanges, key=lambda event: event.timestamp)
+
+    @staticmethod
+    def _inv_announcement_truth(truth: list[LogEvent]) -> list[LogEvent]:
+        return [
+            event
+            for event in truth
+            if event.event_type == LogEventType.TX_OR_RELAY_MESSAGE
+            and event.message_type == "inv"
+            and event.message_size is not None
+            and event.message_size > 0
+        ]
+
+    @staticmethod
+    def _request_like_truth(truth: list[LogEvent]) -> list[LogEvent]:
+        return [
+            event
+            for event in truth
+            if (
+                event.event_type == LogEventType.TX_OR_RELAY_MESSAGE
+                and event.message_type == "getdata"
+            )
+            or event.event_type == LogEventType.BLOCK_REQUEST
+        ]
+
+    @staticmethod
+    def _tx_like_truth(truth: list[LogEvent]) -> list[LogEvent]:
+        return [
+            event
+            for event in truth
+            if event.event_type == LogEventType.TX_OR_RELAY_MESSAGE
+            and event.message_type == "tx"
+            and event.message_size is not None
+            and event.message_size > 0
+        ]
+
+    @staticmethod
+    def _next_message(
+        events: list[LogEvent],
+        start_index: int,
+        message_type: str,
+        deadline: float,
+    ) -> LogEvent | None:
+        for event in events[start_index:]:
+            if event.timestamp > deadline:
+                return None
+            if event.message_type == message_type:
+                return event
+        return None
 
     def _peer_discovery_truth(self, truth: list[LogEvent]) -> list[LogEvent]:
         return [
@@ -713,6 +1082,7 @@ class PredictionValidator:
         truth: list[LogEvent],
         event_type: PassiveEventType,
         window: float,
+        bitcoin_flow_ids: set[str] | None,
         validation_start: float | None,
         validation_end: float | None,
     ) -> list[tuple[PassiveEvent, str, float]]:
@@ -724,4 +1094,4 @@ class PredictionValidator:
             validation_start,
             validation_end,
         )
-        return self._false_positive_matches(predicted, truth, window, None)
+        return self._false_positive_matches(predicted, truth, window, bitcoin_flow_ids)

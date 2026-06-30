@@ -10,6 +10,7 @@ from .models import (
     PassiveAnalysisConfig,
     PassiveEvent,
     PassiveEventType,
+    PassiveTimelineBucket,
     TransportProtocol,
 )
 
@@ -17,6 +18,9 @@ from .models import (
 class PassiveMetadataDetector:
     HIGH_ENTROPY_MIN_BITS = 5.2
     MAX_INITIAL_FLIGHT_RATIO = 8
+    TIMELINE_SCALES_SECONDS = (0.1, 0.25, 1.0)
+    BLOCK_WAVE_WINDOW_SECONDS = 3.0
+    TRANSACTION_SEQUENCE_WINDOW_SECONDS = 8.0
 
     def __init__(
         self,
@@ -28,9 +32,11 @@ class PassiveMetadataDetector:
         peer_discovery_min_bytes: int | None = None,
         peer_discovery_max_elapsed_seconds: float | None = 15.0,
         bip324_required_checks: int = 5,
+        event_flow_scope: str = "bip324-handshake",
     ) -> None:
         self.config = PassiveAnalysisConfig(
             dataset=dataset,
+            event_flow_scope=event_flow_scope,
             flow_window_seconds=flow_window_seconds,
             block_arrival_min_bytes=block_arrival_min_bytes,
             compact_block_min_bytes=compact_block_min_bytes,
@@ -40,14 +46,18 @@ class PassiveMetadataDetector:
             bip324_required_checks=bip324_required_checks,
         )
 
-    def analyze(self, flows: list[Flow]) -> tuple[list[FlowFeatures], list[PassiveEvent]]:
+    def analyze(self, flows: list[Flow]) -> tuple[list[FlowFeatures], list[PassiveEvent], list[PassiveTimelineBucket]]:
         features = [self.extract_features(flow) for flow in flows]
         candidate_ids = {feature.flow_id for feature in features if feature.bitcoin_v2_candidate}
         events: list[PassiveEvent] = []
+        timeline: list[PassiveTimelineBucket] = []
         for flow, feature in zip(flows, features):
-            if feature.flow_id in candidate_ids:
-                events.extend(self.detect_events(flow, feature.flow_id))
-        return features, events
+            if self.config.event_flow_scope == "all-flows" or feature.flow_id in candidate_ids:
+                flow_timeline = self.timeline_buckets(flow, feature.flow_id)
+                timeline.extend(flow_timeline)
+                events.extend(self.detect_events(flow, feature.flow_id, flow_timeline))
+        events = self._apply_temporal_context(events)
+        return features, events, timeline
 
     def extract_features(self, flow: Flow) -> FlowFeatures:
         flow_id = BidirectionalFlowBuilder.flow_id(flow.key)
@@ -62,9 +72,10 @@ class PassiveMetadataDetector:
                 first_payload[direction] = packet.transport_payload_len
 
         initial_flights = self._initial_flights(flow)
+        first_payloads = self._first_payloads(flow)
         entropy = self._entropy(b"".join(packet.captured_payload_prefix for packet in payload_packets[:12]))
         cleartext_hint = self._cleartext_hint(payload_packets)
-        checks = self._bip324_handshake_checks(flow, initial_flights, entropy, cleartext_hint)
+        checks = self._bip324_handshake_checks(flow, initial_flights, first_payloads, entropy, cleartext_hint)
         notes = self._check_notes(checks)
         garbage_a_to_b = self._estimated_handshake_garbage(initial_flights[Direction.A_TO_B])
         garbage_b_to_a = self._estimated_handshake_garbage(initial_flights[Direction.B_TO_A])
@@ -103,7 +114,12 @@ class PassiveMetadataDetector:
             notes=notes,
         )
 
-    def detect_events(self, flow: Flow, flow_id: str) -> list[PassiveEvent]:
+    def detect_events(
+        self,
+        flow: Flow,
+        flow_id: str,
+        timeline: list[PassiveTimelineBucket] | None = None,
+    ) -> list[PassiveEvent]:
         payload_packets = flow.payload_packets()
         if not payload_packets:
             return []
@@ -133,7 +149,11 @@ class PassiveMetadataDetector:
                         direction=direction,
                         observed_bytes=observed_bytes,
                         window_seconds=self.config.flow_window_seconds,
-                        details={"threshold": block_threshold},
+                        details={
+                            "threshold": block_threshold,
+                            "evidence": "large directional burst in a BIP324-looking flow",
+                            "limitations": "classified from passive byte timing only; encrypted message type is not visible",
+                        },
                     )
                 )
             if self._is_compact_block_candidate(observed_bytes, compact_threshold, large_tx_threshold):
@@ -158,6 +178,8 @@ class PassiveMetadataDetector:
                         large_tx_threshold,
                     )
                 )
+            if self._is_inv_candidate(observed_bytes, timestamp, start):
+                events.append(self._inventory_like_event(flow_id, timestamp, direction, observed_bytes))
             if self._is_peer_discovery_candidate(observed_bytes, peer_discovery_threshold, timestamp, start):
                 events.append(
                     self._bucket_event(
@@ -169,18 +191,73 @@ class PassiveMetadataDetector:
                         peer_discovery_threshold,
                     )
                 )
+        events.extend(
+            self._transaction_relay_exchange_events(
+                flow_id,
+                start,
+                buckets,
+                large_tx_threshold,
+                timeline or [],
+            )
+        )
 
         handshake = self._handshake_event(flow, flow_id)
         if handshake is not None:
             events.insert(0, handshake)
         return events
 
+    def timeline_buckets(self, flow: Flow, flow_id: str) -> list[PassiveTimelineBucket]:
+        rows: list[PassiveTimelineBucket] = []
+        for scale in self.TIMELINE_SCALES_SECONDS:
+            grouped: dict[tuple[int, Direction], list[PacketRecord]] = defaultdict(list)
+            for packet in flow.payload_packets():
+                bucket = int((packet.timestamp - flow.start_time) / scale)
+                grouped[(bucket, flow.direction(packet))].append(packet)
+            previous_by_direction: dict[Direction, PassiveTimelineBucket] = {}
+            for (bucket, direction), packets in sorted(grouped.items()):
+                first_ts = min(packet.timestamp for packet in packets)
+                last_ts = max(packet.timestamp for packet in packets)
+                observed_bytes = sum(packet.transport_payload_len for packet in packets)
+                duration = max(0.0, last_ts - first_ts)
+                previous = previous_by_direction.get(direction)
+                gap = None if previous is None else max(0.0, first_ts - previous.last_packet_timestamp)
+                phase = self._phase(first_ts - flow.start_time)
+                row = PassiveTimelineBucket(
+                    dataset=self.config.dataset,
+                    flow_id=flow_id,
+                    scale_seconds=scale,
+                    bucket_index=bucket,
+                    timestamp=flow.start_time + bucket * scale,
+                    seconds_from_flow_start=flow.start_time + bucket * scale - flow.start_time,
+                    direction=direction,
+                    observed_bytes=observed_bytes,
+                    packet_count=len(packets),
+                    first_packet_timestamp=first_ts,
+                    last_packet_timestamp=last_ts,
+                    burst_duration_seconds=duration,
+                    previous_bucket_gap_seconds=gap,
+                    burst_density_bytes_per_second=observed_bytes / max(duration, scale, 0.001),
+                    phase=phase,
+                )
+                rows.append(row)
+                previous_by_direction[direction] = row
+        return rows
+
+    @staticmethod
+    def _phase(seconds_from_flow_start: float) -> str:
+        if seconds_from_flow_start < 1.0:
+            return "handshake"
+        if seconds_from_flow_start < 5.0:
+            return "post_handshake_initial"
+        return "steady_state"
+
     def _handshake_event(self, flow: Flow, flow_id: str) -> PassiveEvent | None:
         flights = self._initial_flights(flow)
+        first_payloads = self._first_payloads(flow)
         payload_packets = flow.payload_packets()
         entropy = self._entropy(b"".join(packet.captured_payload_prefix for packet in payload_packets[:12]))
         cleartext_hint = self._cleartext_hint(payload_packets)
-        checks = self._bip324_handshake_checks(flow, flights, entropy, cleartext_hint)
+        checks = self._bip324_handshake_checks(flow, flights, first_payloads, entropy, cleartext_hint)
         if not self._is_bip324_candidate(checks):
             return None
         first = flights[Direction.A_TO_B]
@@ -236,6 +313,15 @@ class PassiveMetadataDetector:
         return flights
 
     @staticmethod
+    def _first_payloads(flow: Flow) -> dict[Direction, int]:
+        first_payloads = {Direction.A_TO_B: 0, Direction.B_TO_A: 0}
+        for packet in flow.payload_packets():
+            direction = flow.direction(packet)
+            if first_payloads[direction] == 0:
+                first_payloads[direction] = packet.transport_payload_len
+        return first_payloads
+
+    @staticmethod
     def _entropy(data: bytes) -> float:
         if not data:
             return 0.0
@@ -265,11 +351,14 @@ class PassiveMetadataDetector:
         self,
         flow: Flow,
         flights: dict[Direction, int],
+        first_payloads: dict[Direction, int],
         entropy: float,
         cleartext_hint: str | None,
     ) -> dict[str, bool]:
         first = flights[Direction.A_TO_B]
         second = flights[Direction.B_TO_A]
+        first_payload = first_payloads[Direction.A_TO_B]
+        second_payload = first_payloads[Direction.B_TO_A]
         both_directions_have_flights = first > 0 and second > 0
         initial_flights_balanced = (
             both_directions_have_flights
@@ -279,8 +368,10 @@ class PassiveMetadataDetector:
         return {
             "transport_is_tcp": flow.protocol == TransportProtocol.TCP,
             "has_enough_payload_packets": payload_count >= 2,
-            "first_initial_flight_in_range": self._bip324_initial_flight_in_range(first),
-            "second_initial_flight_in_range": self._bip324_initial_flight_in_range(second),
+            "first_initial_flight_in_range": self._bip324_initial_flight_in_range(first)
+            or self._bip324_initial_flight_in_range(first_payload),
+            "second_initial_flight_in_range": self._bip324_initial_flight_in_range(second)
+            or self._bip324_initial_flight_in_range(second_payload),
             "initial_flights_balanced": initial_flights_balanced,
             "entropy_is_high": entropy >= self.HIGH_ENTROPY_MIN_BITS,
             "has_no_cleartext_hint": cleartext_hint is None,
@@ -357,6 +448,11 @@ class PassiveMetadataDetector:
         threshold: int | None,
     ) -> PassiveEvent:
         threshold = max(1, threshold or observed_bytes)
+        details = {
+            "threshold": threshold,
+            "evidence": f"{event_type} threshold crossed in a passive time bucket",
+            "limitations": "classified from encrypted-flow metadata only",
+        }
         return PassiveEvent(
             dataset=self.config.dataset,
             flow_id=flow_id,
@@ -366,7 +462,7 @@ class PassiveMetadataDetector:
             direction=direction,
             observed_bytes=observed_bytes,
             window_seconds=self.config.flow_window_seconds,
-            details={"threshold": threshold},
+            details=details,
         )
 
     @staticmethod
@@ -393,6 +489,238 @@ class PassiveMetadataDetector:
         if large_tx_threshold is None or timestamp - flow_start < 3.0:
             return False
         return large_tx_threshold <= observed_bytes <= max(large_tx_threshold * 3, large_tx_threshold + 1500)
+
+    @staticmethod
+    def _is_inv_candidate(observed_bytes: int, timestamp: float, flow_start: float) -> bool:
+        if timestamp - flow_start < 1.0:
+            return False
+        return 20 <= observed_bytes <= 180
+
+    @staticmethod
+    def _estimated_inventory_items(observed_bytes: int) -> int:
+        return max(1, round(max(0, observed_bytes - 1) / 36))
+
+    def _transaction_relay_exchange_events(
+        self,
+        flow_id: str,
+        flow_start: float,
+        buckets: dict[tuple[int, Direction], int],
+        large_tx_threshold: int | None,
+        timeline: list[PassiveTimelineBucket],
+    ) -> list[PassiveEvent]:
+        minimum_tx_bytes = max(200, round((large_tx_threshold or 400) * 0.60))
+        small_upper = 260
+        events: list[PassiveEvent] = []
+        one_second = [row for row in timeline if row.scale_seconds == 1.0 and row.phase != "handshake"]
+        quarter_second = [row for row in timeline if row.scale_seconds == 0.25 and row.phase != "handshake"]
+        small_bursts = [
+            row
+            for row in quarter_second
+            if 20 <= row.observed_bytes <= small_upper
+        ]
+        tx_bursts = [
+            row
+            for row in one_second
+            if row.observed_bytes >= minimum_tx_bytes
+        ]
+        used_tx_buckets: set[tuple[float, Direction]] = set()
+        for inv in small_bursts:
+            request_direction = self._opposite_direction(inv.direction)
+            request_candidates = [
+                row
+                for row in small_bursts
+                if row.direction == request_direction
+                and 0.0 <= row.timestamp - inv.timestamp <= 5.0
+            ]
+            if not request_candidates:
+                continue
+            request = min(request_candidates, key=lambda row: row.timestamp - inv.timestamp)
+            tx_candidates = [
+                row
+                for row in tx_bursts
+                if row.direction == inv.direction
+                and (row.timestamp, row.direction) not in used_tx_buckets
+                and 0.0 <= row.timestamp - request.timestamp <= self.TRANSACTION_SEQUENCE_WINDOW_SECONDS
+            ]
+            if not tx_candidates:
+                continue
+            tx = min(tx_candidates, key=lambda row: row.timestamp - request.timestamp)
+            used_tx_buckets.add((tx.timestamp, tx.direction))
+            events.append(self._inventory_like_event(flow_id, inv.timestamp, inv.direction, inv.observed_bytes))
+            events.append(
+                PassiveEvent(
+                    dataset=self.config.dataset,
+                    flow_id=flow_id,
+                    timestamp=request.timestamp,
+                    event_type=PassiveEventType.REQUEST_LIKE,
+                    signal_strength=1.0,
+                    direction=request.direction,
+                    observed_bytes=request.observed_bytes,
+                    window_seconds=request.scale_seconds,
+                    details={
+                        "threshold_min": 20,
+                        "threshold_max": small_upper,
+                        "evidence": "small opposite-direction burst shortly after inventory-like burst",
+                        "limitations": "could be getdata-like, addr-like, or another encrypted small message",
+                    },
+                )
+            )
+            events.append(
+                PassiveEvent(
+                    dataset=self.config.dataset,
+                    flow_id=flow_id,
+                    timestamp=tx.timestamp,
+                    event_type=PassiveEventType.TX_LIKE,
+                    signal_strength=min(1.0, tx.observed_bytes / max(minimum_tx_bytes, 1)),
+                    direction=tx.direction,
+                    observed_bytes=tx.observed_bytes,
+                    window_seconds=tx.scale_seconds,
+                    details={
+                        "threshold": minimum_tx_bytes,
+                        "evidence": "medium/large burst after passive inventory/request-like exchange",
+                        "limitations": "encrypted payload prevents exact tx message identification",
+                    },
+                )
+            )
+            events.append(
+                PassiveEvent(
+                    dataset=self.config.dataset,
+                    flow_id=flow_id,
+                    timestamp=tx.timestamp,
+                    event_type=PassiveEventType.TRANSACTION_RELAY_EXCHANGE,
+                    signal_strength=min(1.0, tx.observed_bytes / max(minimum_tx_bytes, 1)),
+                    direction=inv.direction,
+                    observed_bytes=tx.observed_bytes,
+                    window_seconds=self.TRANSACTION_SEQUENCE_WINDOW_SECONDS,
+                    details={
+                        "estimated_tx_bytes": tx.observed_bytes,
+                        "inv_bytes": inv.observed_bytes,
+                        "getdata_bytes": request.observed_bytes,
+                        "inv_to_getdata_seconds": request.timestamp - inv.timestamp,
+                        "getdata_to_tx_seconds": tx.timestamp - request.timestamp,
+                        "threshold": minimum_tx_bytes,
+                        "evidence": "inventory-like burst, opposite request-like burst, then tx-like burst in one flow",
+                        "limitations": "passive metadata sequence; exact INV/GETDATA/TX command names are validated only after detection",
+                    },
+                )
+            )
+        return events
+
+    def _inventory_like_event(
+        self,
+        flow_id: str,
+        timestamp: float,
+        direction: Direction,
+        observed_bytes: int,
+    ) -> PassiveEvent:
+        return PassiveEvent(
+            dataset=self.config.dataset,
+            flow_id=flow_id,
+            timestamp=timestamp,
+            event_type=PassiveEventType.INV_ANNOUNCEMENT,
+            signal_strength=1.0,
+            direction=direction,
+            observed_bytes=observed_bytes,
+            window_seconds=self.config.flow_window_seconds,
+            details={
+                "estimated_inventory_items": self._estimated_inventory_items(observed_bytes),
+                "threshold_min": 20,
+                "threshold_max": 180,
+                "passive_family": str(PassiveEventType.INVENTORY_LIKE),
+                "evidence": "small post-handshake encrypted burst with inventory-vector-sized byte count",
+                "limitations": "high-confidence candidate, but encrypted payload prevents direct INV parsing",
+            },
+        )
+
+    def _apply_temporal_context(self, events: list[PassiveEvent]) -> list[PassiveEvent]:
+        wave_events = self._block_wave_events(events)
+        supported_windows = [
+            (event.timestamp - self.BLOCK_WAVE_WINDOW_SECONDS, event.timestamp + self.BLOCK_WAVE_WINDOW_SECONDS)
+            for event in wave_events
+        ]
+        contextualized: list[PassiveEvent] = []
+        for event in events:
+            if event.event_type in {PassiveEventType.BLOCK_ARRIVAL, PassiveEventType.COMPACT_BLOCK_ARRIVAL}:
+                support_count = self._temporal_support_count(event, events)
+                if not any(start <= event.timestamp <= end for start, end in supported_windows):
+                    continue
+                if event.event_type == PassiveEventType.BLOCK_ARRIVAL and not self._strong_block_burst(event):
+                    continue
+                details = dict(event.details)
+                details["temporal_support_flow_count"] = support_count
+                details["evidence"] = (
+                    "large/compact-block-like burst inside a multi-flow propagation wave"
+                )
+                contextualized.append(event.model_copy(update={"details": details}))
+                continue
+            contextualized.append(event)
+        return sorted(contextualized + wave_events, key=lambda event: (event.timestamp, str(event.event_type)))
+
+    @staticmethod
+    def _strong_block_burst(event: PassiveEvent) -> bool:
+        threshold = int(event.details.get("threshold") or 0)
+        return event.observed_bytes >= max(1500, threshold * 4)
+
+    def _block_wave_events(self, events: list[PassiveEvent]) -> list[PassiveEvent]:
+        candidates = [
+            event
+            for event in events
+            if event.event_type in {PassiveEventType.BLOCK_ARRIVAL, PassiveEventType.COMPACT_BLOCK_ARRIVAL}
+        ]
+        waves: list[PassiveEvent] = []
+        used: set[int] = set()
+        ordered = sorted(enumerate(candidates), key=lambda item: item[1].timestamp)
+        for idx, event in ordered:
+            if idx in used:
+                continue
+            cluster = [
+                (other_idx, other)
+                for other_idx, other in ordered
+                if other_idx not in used
+                and abs(other.timestamp - event.timestamp) <= self.BLOCK_WAVE_WINDOW_SECONDS
+            ]
+            flow_ids = {item.flow_id for _, item in cluster}
+            if len(flow_ids) < 2:
+                continue
+            used.update(other_idx for other_idx, _ in cluster)
+            representative = max((item for _, item in cluster), key=lambda item: item.observed_bytes)
+            first_ts = min(item.timestamp for _, item in cluster)
+            last_ts = max(item.timestamp for _, item in cluster)
+            waves.append(
+                PassiveEvent(
+                    dataset=self.config.dataset,
+                    flow_id=representative.flow_id,
+                    timestamp=first_ts,
+                    event_type=PassiveEventType.BLOCK_PROPAGATION_WAVE,
+                    signal_strength=min(1.0, len(flow_ids) / 4),
+                    direction=Direction.BIDIRECTIONAL,
+                    observed_bytes=sum(item.observed_bytes for _, item in cluster),
+                    window_seconds=max(self.BLOCK_WAVE_WINDOW_SECONDS, last_ts - first_ts),
+                    details={
+                        "supporting_flow_count": len(flow_ids),
+                        "supporting_event_count": len(cluster),
+                        "first_event_timestamp": first_ts,
+                        "last_event_timestamp": last_ts,
+                        "representative_flow_id": representative.flow_id,
+                        "evidence": "block/compact-block-sized bursts appeared across multiple BIP324 flows close in time",
+                        "limitations": "multi-flow passive propagation signal; exact block command is validated only with logs",
+                    },
+                )
+            )
+        return waves
+
+    @staticmethod
+    def _temporal_support_count(event: PassiveEvent, events: list[PassiveEvent]) -> int:
+        return len({
+            candidate.flow_id
+            for candidate in events
+            if candidate.event_type in {PassiveEventType.BLOCK_ARRIVAL, PassiveEventType.COMPACT_BLOCK_ARRIVAL}
+            and abs(candidate.timestamp - event.timestamp) <= PassiveMetadataDetector.BLOCK_WAVE_WINDOW_SECONDS
+        })
+
+    @staticmethod
+    def _opposite_direction(direction: Direction) -> Direction:
+        return Direction.B_TO_A if direction == Direction.A_TO_B else Direction.A_TO_B
 
     def _is_peer_discovery_candidate(
         self,

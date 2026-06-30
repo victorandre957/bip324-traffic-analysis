@@ -4,8 +4,11 @@ mainnet_data/*
 data_to_analysis/*
 *.pcap
 *.pcapng
+*.pcap.gz
+*.pcapng.gz
 *.log
 *.csv
 *.json
 !pyproject.toml
 !.gitignore
+data_to_analysis*/

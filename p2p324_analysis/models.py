@@ -25,7 +25,13 @@ class PassiveEventType(StrEnum):
     BIP324_HANDSHAKE = "bip324_handshake_candidate"
     BLOCK_ARRIVAL = "block_arrival_candidate"
     COMPACT_BLOCK_ARRIVAL = "compact_block_candidate"
+    BLOCK_PROPAGATION_WAVE = "block_propagation_wave_candidate"
     LARGE_TRANSACTION = "large_transaction_candidate"
+    INV_ANNOUNCEMENT = "inv_announcement_candidate"
+    INVENTORY_LIKE = "inventory_like_candidate"
+    REQUEST_LIKE = "request_like_candidate"
+    TX_LIKE = "tx_like_candidate"
+    TRANSACTION_RELAY_EXCHANGE = "transaction_relay_exchange_candidate"
     PEER_DISCOVERY_RESPONSE = "peer_discovery_response_candidate"
 
 
@@ -166,6 +172,24 @@ class PassiveEvent(StrictModel):
     details: dict[str, Any] = Field(default_factory=dict)
 
 
+class PassiveTimelineBucket(StrictModel):
+    dataset: str
+    flow_id: str
+    scale_seconds: float
+    bucket_index: int
+    timestamp: float
+    seconds_from_flow_start: float
+    direction: Direction
+    observed_bytes: int
+    packet_count: int
+    first_packet_timestamp: float
+    last_packet_timestamp: float
+    burst_duration_seconds: float
+    previous_bucket_gap_seconds: float | None = None
+    burst_density_bytes_per_second: float
+    phase: str
+
+
 class LogEvent(StrictModel):
     dataset: str
     node: str
@@ -230,6 +254,7 @@ class IpIdentity(StrictModel):
 
 class PassiveAnalysisConfig(StrictModel):
     dataset: str
+    event_flow_scope: str = "bip324-handshake"
     flow_window_seconds: float = Field(default=1.0, gt=0)
     block_arrival_min_bytes: int | None = Field(default=None, ge=0)
     compact_block_min_bytes: int | None = Field(default=None, ge=0)
@@ -244,6 +269,9 @@ class PassiveAnalysisConfig(StrictModel):
 class DatasetSummary(StrictModel):
     name: str
     analysis_profile: str = "warnet"
+    event_flow_scope: str = "bip324-handshake"
+    bitcoin_port_filter: bool = False
+    bitcoin_port: int | None = None
     pcap_path: str
     log_paths: list[str]
     ip_map_path: str | None

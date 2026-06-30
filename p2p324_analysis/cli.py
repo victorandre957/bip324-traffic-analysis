@@ -20,6 +20,14 @@ def main() -> None:
     )
     parser.add_argument("--root", default=".", help="Repository root used for default dataset discovery.")
     parser.add_argument("--output", default=None, help="Directory where CSV/JSON reports will be written.")
+    parser.add_argument(
+        "--compare-bitcoin-port-filter",
+        action="store_true",
+        help=(
+            "Run three analysis scopes: isolated heuristics on all flows, isolated heuristics "
+            "on Bitcoin-port flows only, and the normal BIP324-handshake-filtered analysis."
+        ),
+    )
 
     custom = parser.add_argument_group("custom single-capture mode")
     custom.add_argument("--pcap", action="append", help="Custom PCAP path. Can be passed more than once.")
@@ -30,7 +38,11 @@ def main() -> None:
 
     directory = parser.add_argument_group("directory discovery mode")
     directory.add_argument("--data-dir", default=None, help="Directory to scan for PCAP/log files.")
-    directory.add_argument("--pcap-glob", default="*.pcap", help="Glob used with --data-dir or --mainnet.")
+    directory.add_argument(
+        "--pcap-glob",
+        default="auto",
+        help="Glob used with --data-dir or --mainnet. Use 'auto' for .pcap, .pcapng, and gzip-compressed variants.",
+    )
     directory.add_argument("--log-glob", default="debug*.log", help="Optional log glob used with --data-dir or --mainnet.")
     directory.add_argument("--dataset-prefix", default=None, help="Dataset name prefix used with --data-dir.")
 
@@ -88,12 +100,48 @@ def main() -> None:
             "or use --mainnet for mainnet_data."
         )
 
+    if args.compare_bitcoin_port_filter:
+        datasets = _with_detection_scope_comparison_datasets(datasets)
+
     output_dir = args.output or (DEFAULT_MAINNET_OUTPUT if args.mainnet else DEFAULT_WARNET_OUTPUT)
     AnalysisPipeline(output_dir).run(datasets)
 
 
 def _default_mainnet_dir(root: Path) -> Path:
     return root / "mainnet_data"
+
+
+def _with_detection_scope_comparison_datasets(datasets: list[DatasetConfig]) -> list[DatasetConfig]:
+    expanded: list[DatasetConfig] = []
+    for dataset in datasets:
+        expanded.append(
+            dataset.model_copy(
+                update={
+                    "name": f"{dataset.name}-all-flows",
+                    "event_flow_scope": "all-flows",
+                    "bitcoin_port_filter": False,
+                }
+            )
+        )
+        expanded.append(
+            dataset.model_copy(
+                update={
+                    "name": f"{dataset.name}-bitcoin-port",
+                    "event_flow_scope": "all-flows",
+                    "bitcoin_port_filter": True,
+                }
+            )
+        )
+        expanded.append(
+            dataset.model_copy(
+                update={
+                    "name": f"{dataset.name}-bip324-handshake",
+                    "event_flow_scope": "bip324-handshake",
+                    "bitcoin_port_filter": False,
+                }
+            )
+        )
+    return expanded
 
 
 if __name__ == "__main__":
