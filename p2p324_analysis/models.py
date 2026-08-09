@@ -82,8 +82,26 @@ class PacketRecord(StrictModel):
     src_port: int
     dst_port: int
     ip_total_len: int
+    ip_version: int
+    ip_ttl: int | None = None
+    ip_flags: int | None = None
+    ip_dont_fragment: bool | None = None
+    ip_more_fragments: bool | None = None
+    ip_fragment_offset: int | None = None
+    ipv6_hop_limit: int | None = None
     transport_payload_len: int
     tcp_flags: int = 0
+    tcp_sequence_number: int | None = None
+    tcp_ack_number: int | None = None
+    tcp_header_len: int | None = None
+    tcp_retransmitted_bytes: int = 0
+    tcp_out_of_order: bool = False
+    tcp_window_size: int | None = None
+    tcp_options: list[str] = Field(default_factory=list)
+    tcp_mss: int | None = None
+    tcp_window_scale: int | None = None
+    tcp_sack_permitted: bool | None = None
+    tcp_timestamp_present: bool | None = None
     captured_payload_prefix: bytes = b""
 
     @property
@@ -94,9 +112,14 @@ class PacketRecord(StrictModel):
     def dst(self) -> Endpoint:
         return (self.dst_ip, self.dst_port)
 
+    @property
+    def effective_transport_payload_len(self) -> int:
+        return max(0, self.transport_payload_len - self.tcp_retransmitted_bytes)
+
 
 class Flow(MutableModel):
     key: FlowKey
+    session_index: int = 0
     packets: list[PacketRecord] = Field(default_factory=list)
 
     @property
@@ -123,6 +146,9 @@ class Flow(MutableModel):
         return Direction.A_TO_B if packet.src == self.endpoint_a else Direction.B_TO_A
 
     def payload_packets(self) -> list[PacketRecord]:
+        return [packet for packet in self.packets if packet.effective_transport_payload_len > 0]
+
+    def captured_payload_packets(self) -> list[PacketRecord]:
         return [packet for packet in self.packets if packet.transport_payload_len > 0]
 
 
@@ -169,6 +195,7 @@ class PassiveEvent(StrictModel):
     direction: Direction
     observed_bytes: int
     window_seconds: float
+    confidence: str = "unrated"
     details: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -188,6 +215,63 @@ class PassiveTimelineBucket(StrictModel):
     previous_bucket_gap_seconds: float | None = None
     burst_density_bytes_per_second: float
     phase: str
+
+
+class PassiveSegmentEvidence(StrictModel):
+    dataset: str
+    flow_id: str
+    packet_index: int
+    timestamp: float
+    seconds_from_flow_start: float
+    direction: Direction
+    tcp_payload_len: int
+    effective_payload_len: int
+    retransmitted_bytes: int
+    tcp_out_of_order: bool = False
+    tcp_sequence_number: int | None = None
+    tcp_ack_number: int | None = None
+    tcp_flags: int
+    previous_segment_gap_seconds: float | None = None
+    phase: str
+    paper_size_candidates: list[str] = Field(default_factory=list)
+    inventory_vector_count: int | None = None
+    is_exact_size_evidence: bool = False
+    limitations: str = (
+        "TCP segmentation can split one BIP324 packet or combine multiple encrypted packets; "
+        "size candidates are passive evidence, not decoded message types."
+    )
+
+
+class TcpFingerprint(StrictModel):
+    dataset: str
+    flow_id: str
+    key: FlowKey
+    observed_packet: str
+    packet_timestamp: float | None = None
+    fingerprint_source: str
+    inferred_remote_endpoint: str | None = None
+    inferred_remote_ip: str | None = None
+    inferred_remote_port: int | None = None
+    ip_version: int | None = None
+    initial_ttl: int | None = None
+    inferred_ttl_bucket: str | None = None
+    tcp_window_size: int | None = None
+    tcp_window_scale: int | None = None
+    tcp_mss: int | None = None
+    tcp_options: list[str] = Field(default_factory=list)
+    tcp_options_signature: str = ""
+    tcp_sack_permitted: bool | None = None
+    tcp_timestamp_present: bool | None = None
+    ip_dont_fragment: bool | None = None
+    ip_more_fragments: bool | None = None
+    ip_fragment_offset: int | None = None
+    signature: str
+    os_family_guess: str = "unknown"
+    os_guess_confidence: str = "none"
+    caveat: str = (
+        "Passive TCP/IP fingerprint only; NAT, VPS kernels, middleboxes, and Kubernetes nodes "
+        "can make this differ from the Bitcoin node operator OS."
+    )
 
 
 class LogEvent(StrictModel):

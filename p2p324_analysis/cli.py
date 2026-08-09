@@ -43,7 +43,11 @@ def main() -> None:
         default="auto",
         help="Glob used with --data-dir or --mainnet. Use 'auto' for .pcap, .pcapng, and gzip-compressed variants.",
     )
-    directory.add_argument("--log-glob", default="debug*.log", help="Optional log glob used with --data-dir or --mainnet.")
+    directory.add_argument(
+        "--log-glob",
+        default="auto",
+        help="Log glob used with --data-dir or --mainnet. Auto finds Core debug logs.",
+    )
     directory.add_argument("--dataset-prefix", default=None, help="Dataset name prefix used with --data-dir.")
 
     parser.add_argument(

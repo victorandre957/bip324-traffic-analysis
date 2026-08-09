@@ -244,6 +244,10 @@ class PcapFileReader:
         if version != 4 or ihl < 20 or len(data) < ihl:
             return None
         ip_total_len = struct.unpack("!H", data[2:4])[0]
+        flags_fragment = struct.unpack("!H", data[6:8])[0]
+        ip_flags = flags_fragment >> 13
+        fragment_offset = flags_fragment & 0x1FFF
+        ttl = data[8]
         protocol_num = data[9]
         src_ip = str(ipaddress.IPv4Address(data[12:16]))
         dst_ip = str(ipaddress.IPv4Address(data[16:20]))
@@ -259,6 +263,12 @@ class PcapFileReader:
             dst_ip,
             ip_total_len,
             ihl,
+            4,
+            ttl,
+            ip_flags,
+            bool(ip_flags & 0b010),
+            bool(ip_flags & 0b001),
+            fragment_offset,
             transport,
         )
 
@@ -275,6 +285,7 @@ class PcapFileReader:
             return None
         payload_len = struct.unpack("!H", data[4:6])[0]
         next_header = data[6]
+        hop_limit = data[7]
         src_ip = str(ipaddress.IPv6Address(data[8:24]))
         dst_ip = str(ipaddress.IPv6Address(data[24:40]))
         transport = data[40:]
@@ -289,6 +300,12 @@ class PcapFileReader:
             dst_ip,
             payload_len + 40,
             40,
+            6,
+            hop_limit,
+            None,
+            None,
+            None,
+            None,
             transport,
         )
 
@@ -304,16 +321,35 @@ class PcapFileReader:
         dst_ip: str,
         ip_total_len: int,
         ip_header_len: int,
+        ip_version: int,
+        ip_ttl: int | None,
+        ip_flags: int | None,
+        ip_dont_fragment: bool | None,
+        ip_more_fragments: bool | None,
+        ip_fragment_offset: int | None,
         transport: bytes,
     ) -> PacketRecord | None:
+        tcp_window_size = None
+        tcp_options: list[str] = []
+        tcp_mss = None
+        tcp_window_scale = None
+        tcp_sack_permitted = None
+        tcp_timestamp_present = None
         if protocol == TransportProtocol.TCP:
             if len(transport) < 20:
                 return None
             src_port, dst_port = struct.unpack("!HH", transport[:4])
+            sequence_number, ack_number = struct.unpack("!II", transport[4:12])
             data_offset = (transport[12] >> 4) * 4
-            if data_offset < 20:
+            if data_offset < 20 or len(transport) < data_offset:
                 return None
             flags = transport[13]
+            tcp_window_size = struct.unpack("!H", transport[14:16])[0]
+            tcp_options = PcapFileReader._parse_tcp_options(transport[20:data_offset])
+            tcp_mss = PcapFileReader._tcp_option_value(tcp_options, "mss")
+            tcp_window_scale = PcapFileReader._tcp_option_value(tcp_options, "ws")
+            tcp_sack_permitted = "sackok" in tcp_options
+            tcp_timestamp_present = "ts" in tcp_options
             payload_len = max(0, ip_total_len - ip_header_len - data_offset)
             prefix = transport[data_offset : data_offset + min(64, max(0, len(transport) - data_offset))]
         elif protocol == TransportProtocol.UDP:
@@ -321,6 +357,9 @@ class PcapFileReader:
                 return None
             src_port, dst_port, udp_len = struct.unpack("!HHH", transport[:6])
             flags = 0
+            sequence_number = None
+            ack_number = None
+            data_offset = 8
             payload_len = max(0, udp_len - 8)
             prefix = transport[8 : 8 + min(64, max(0, len(transport) - 8))]
         else:
@@ -338,7 +377,73 @@ class PcapFileReader:
             src_port=src_port,
             dst_port=dst_port,
             ip_total_len=ip_total_len,
+            ip_version=ip_version,
+            ip_ttl=ip_ttl,
+            ip_flags=ip_flags,
+            ip_dont_fragment=ip_dont_fragment,
+            ip_more_fragments=ip_more_fragments,
+            ip_fragment_offset=ip_fragment_offset,
+            ipv6_hop_limit=ip_ttl if ip_version == 6 else None,
             transport_payload_len=payload_len,
             tcp_flags=flags,
+            tcp_sequence_number=sequence_number,
+            tcp_ack_number=ack_number,
+            tcp_header_len=data_offset if protocol == TransportProtocol.TCP else None,
+            tcp_window_size=tcp_window_size,
+            tcp_options=tcp_options,
+            tcp_mss=tcp_mss,
+            tcp_window_scale=tcp_window_scale,
+            tcp_sack_permitted=tcp_sack_permitted,
+            tcp_timestamp_present=tcp_timestamp_present,
             captured_payload_prefix=prefix,
         )
+
+    @staticmethod
+    def _parse_tcp_options(data: bytes) -> list[str]:
+        options: list[str] = []
+        offset = 0
+        while offset < len(data):
+            kind = data[offset]
+            if kind == 0:
+                options.append("eol")
+                break
+            if kind == 1:
+                options.append("nop")
+                offset += 1
+                continue
+            if offset + 1 >= len(data):
+                options.append(f"malformed:{kind}")
+                break
+            length = data[offset + 1]
+            if length < 2 or offset + length > len(data):
+                options.append(f"malformed:{kind}")
+                break
+            value = data[offset + 2 : offset + length]
+            options.append(PcapFileReader._tcp_option_name(kind, value))
+            offset += length
+        return options
+
+    @staticmethod
+    def _tcp_option_name(kind: int, value: bytes) -> str:
+        if kind == 2 and len(value) == 2:
+            return f"mss:{struct.unpack('!H', value)[0]}"
+        if kind == 3 and len(value) == 1:
+            return f"ws:{value[0]}"
+        if kind == 4 and not value:
+            return "sackok"
+        if kind == 5:
+            return "sack"
+        if kind == 8 and len(value) == 8:
+            return "ts"
+        return f"opt{kind}:{len(value)}"
+
+    @staticmethod
+    def _tcp_option_value(options: list[str], prefix: str) -> int | None:
+        needle = f"{prefix}:"
+        for option in options:
+            if option.startswith(needle):
+                try:
+                    return int(option.removeprefix(needle))
+                except ValueError:
+                    return None
+        return None
