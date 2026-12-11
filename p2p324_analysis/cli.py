@@ -49,6 +49,12 @@ def main() -> None:
         help="Log glob used with --data-dir or --mainnet. Auto finds Core debug logs.",
     )
     directory.add_argument("--dataset-prefix", default=None, help="Dataset name prefix used with --data-dir.")
+    directory.add_argument(
+        "--event-flow-scope",
+        choices=("all-flows", "bip324-handshake"),
+        default="bip324-handshake",
+        help="Scope of flows considered by passive event detectors.",
+    )
 
     parser.add_argument(
         "--mainnet",
@@ -106,6 +112,11 @@ def main() -> None:
 
     if args.compare_bitcoin_port_filter:
         datasets = _with_detection_scope_comparison_datasets(datasets)
+    else:
+        datasets = [
+            dataset.model_copy(update={"event_flow_scope": args.event_flow_scope})
+            for dataset in datasets
+        ]
 
     output_dir = args.output or (DEFAULT_MAINNET_OUTPUT if args.mainnet else DEFAULT_WARNET_OUTPUT)
     AnalysisPipeline(output_dir).run(datasets)

@@ -1,7 +1,11 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "bip324-traffic-analysis"
 version = "0.1.0"
-description = "Passive analysis of Bitcoin P2P v2/BIP324 traffic captures"
+description = "Historical passive heuristics and statistical analysis of Bitcoin BIP324 traffic"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -11,3 +15,9 @@ dependencies = [
     "pandas>=2.0",
     "pydantic>=2.7",
 ]
+
+[project.scripts]
+bip324-traffic-analysis = "p2p324_analysis.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["p2p324_analysis*"]

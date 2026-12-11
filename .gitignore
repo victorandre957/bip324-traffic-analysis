@@ -12,3 +12,7 @@ data_to_analysis/*
 !pyproject.toml
 !.gitignore
 data_to_analysis*/
+
+*.egg-info/
+build/
+dist/

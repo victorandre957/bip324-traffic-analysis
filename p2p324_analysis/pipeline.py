@@ -250,17 +250,16 @@ class AnalysisPipeline:
 
     @staticmethod
     def _scope_flows_to_lab(flows: list[Flow], ip_identities: dict[str, IpIdentity]) -> list[Flow]:
-        if not ip_identities:
-            return flows
+        """Keep every observed flow except traffic to or from the capture pod."""
         scoped: list[Flow] = []
         for flow in flows:
             endpoint_a_ip = flow.key[1][0]
             endpoint_b_ip = flow.key[2][0]
             identity_a = ip_identities.get(endpoint_a_ip)
             identity_b = ip_identities.get(endpoint_b_ip)
-            if identity_a is None or identity_b is None:
-                continue
-            if identity_a.role == IpIdentityRole.SNIFFER or identity_b.role == IpIdentityRole.SNIFFER:
+            if (identity_a is not None and identity_a.role == IpIdentityRole.SNIFFER) or (
+                identity_b is not None and identity_b.role == IpIdentityRole.SNIFFER
+            ):
                 continue
             scoped.append(flow)
         return scoped
